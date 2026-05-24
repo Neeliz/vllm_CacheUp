@@ -347,60 +347,40 @@ class Scheduler(SchedulerInterface):
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
 
-            if (
-                request.num_output_placeholders > 0
-                # This is (num_computed_tokens + 1) - (num_output_placeholders - 1).
-                # Since output placeholders are also included in the computed tokens
-                # count, we subtract (num_output_placeholders - 1) to remove any draft
-                # tokens, so that we can be sure no further steps are needed even if
-                # they are all rejected.
-                and request.num_computed_tokens + 2 - request.num_output_placeholders
-                >= request.num_prompt_tokens + request.max_tokens
-            ):
-                # Async scheduling: Avoid scheduling an extra step when we are sure that
-                # the previous step has reached request.max_tokens. We don't schedule
-                # partial draft tokens since this prevents uniform decode optimizations.
-                req_index += 1
-                continue
-
+            # normally = 1
             num_new_tokens = (
-                request.num_tokens_with_spec
-                + request.num_output_placeholders
-                - request.num_computed_tokens
+                request.num_tokens_with_spec         # prompt + decode + spec(=0)
+                + request.num_output_placeholders    # request.num_output_placeholders = 1 when speculative decoding disabled
+                - request.num_computed_tokens       # prompt + decode       
             )
+
+            # # ==================== 以下為我幫你加的 debug print ====================
+            # print(
+            #     f"[DEBUG Scheduler] num_tokens_with_spec={request.num_tokens_with_spec} | "
+            #     f"num_computed_tokens={request.num_computed_tokens} | "
+            #     f"num_output_placeholders={request.num_output_placeholders} | "
+            #     f"num_new_tokens(計算後)={num_new_tokens} | "
+            #     f"token_budget={token_budget} | "
+            # )
+            # # =====================================================================
+
+            # chuncked prefill
             if 0 < self.scheduler_config.long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = self.scheduler_config.long_prefill_token_threshold
+            
             num_new_tokens = min(num_new_tokens, token_budget)
 
             # Make sure the input position does not exceed the max model len.
-            # This is necessary when using spec decoding.
+            # This is necessary when using spec decoding. (when spec num_new_tokens might be big)
             num_new_tokens = min(
                 num_new_tokens, self.max_model_len - 1 - request.num_computed_tokens
             )
 
-            # Schedule encoder inputs.
+            # Schedule encoder inputs. (ignore)
             encoder_inputs_to_schedule = None
             external_load_encoder_input: list[int] = []
             new_encoder_compute_budget = encoder_compute_budget
-            if request.has_encoder_inputs:
-                (
-                    encoder_inputs_to_schedule,
-                    num_new_tokens,
-                    new_encoder_compute_budget,
-                    external_load_encoder_input,
-                ) = self._try_schedule_encoder_inputs(
-                    request,
-                    request.num_computed_tokens,
-                    num_new_tokens,
-                    encoder_compute_budget,
-                    shift_computed_tokens=1 if self.use_eagle else 0,
-                )
-
-            if self.need_mamba_block_aligned_split:
-                num_new_tokens = self._mamba_block_aligned_split(
-                    request, num_new_tokens
-                )
-
+            
             if num_new_tokens == 0:
                 # The request cannot be scheduled because one of the following
                 # reasons:
@@ -417,6 +397,8 @@ class Scheduler(SchedulerInterface):
                 # we do not strictly follow the FCFS scheduling policy and
                 # allow the lower-priority requests to be scheduled.
                 req_index += 1
+
+                # back to while on the top, try to add next running request
                 continue
 
             # Schedule newly needed KV blocks for the request.
@@ -425,20 +407,22 @@ class Scheduler(SchedulerInterface):
                     new_blocks = self.kv_cache_manager.allocate_slots(
                         request,
                         num_new_tokens,
-                        num_lookahead_tokens=self.num_lookahead_tokens,
+                        num_lookahead_tokens=self.num_lookahead_tokens, # =0 when disable speculative decoding
                     )
 
                     if new_blocks is not None:
-                        # The request can be scheduled.
+                        # The request can be scheduled. jump out if while
                         break
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
+                        # find request to preempted
                         preempted_req = max(
                             self.running,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
+                        # remove preempted request
                         self.running.remove(preempted_req)
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
@@ -457,10 +441,16 @@ class Scheduler(SchedulerInterface):
                                     for i in preempted_encoder_inputs
                                 )
                                 encoder_compute_budget += num_embeds_to_restore
+                            
+                            # Python 的 list.remove() 會把後面所有元素往前移動一位（index 全部 -1）。
+                            # 如果不做修正，當迴圈走到 req_index += 1 時，就會跳過原本的下一個 request，導致某些 request 永遠不會被處理。
                             req_index -= 1
+                    
+                    # FCFS, pop(discard) the last request
                     else:
                         preempted_req = self.running.pop()
 
+                    # change preempted request state to PREEMPTED
                     self._preempt_request(preempted_req, scheduled_timestamp)
                     preempted_reqs.append(preempted_req)
                     if preempted_req == request:
@@ -471,7 +461,7 @@ class Scheduler(SchedulerInterface):
                 # Cannot schedule this request.
                 break
 
-            # Schedule the request.
+            # Schedule the request. (Add to scheduled_running state, allocate blocks)
             scheduled_running_reqs.append(request)
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
@@ -479,7 +469,7 @@ class Scheduler(SchedulerInterface):
             token_budget -= num_new_tokens
             req_index += 1
 
-            # Speculative decode related.
+            # Speculative decode related. (ignore)
             if request.spec_token_ids:
                 num_scheduled_spec_tokens = (
                     num_new_tokens
@@ -497,7 +487,7 @@ class Scheduler(SchedulerInterface):
                 # next step when applicable.
                 request.spec_token_ids = []
 
-            # Encoder-related.
+            # Encoder-related. (ignore)
             if encoder_inputs_to_schedule:
                 scheduled_encoder_inputs[request_id] = encoder_inputs_to_schedule
                 # Allocate the encoder cache.
@@ -512,7 +502,7 @@ class Scheduler(SchedulerInterface):
                     if self.ec_connector is not None:
                         self.ec_connector.update_state_after_alloc(request, i)
 
-        # Record the LoRAs in scheduled_running_reqs
+        # Record the LoRAs in scheduled_running_reqs (ignore)
         scheduled_loras: set[int] = set()
         if self.lora_config:
             scheduled_loras = set(
@@ -524,19 +514,25 @@ class Scheduler(SchedulerInterface):
 
         # Next, schedule the WAITING requests.
         if not preempted_reqs and self._pause_state == PauseState.UNPAUSED:
+
+            #建立一個臨時的 queue（step_skipped_waiting），用來存放這次 step 裡暫時無法排程的 waiting 請求。
             step_skipped_waiting = create_request_queue(self.policy)
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
                     break
 
+                # 呼叫內部函式 _select_waiting_queue_for_scheduling()，決定這次要從哪一個 queue 取請求：
+                # 可能是 self.waiting（正常等待中的請求）也可能是 self.skipped_waiting（上次被 skip 的請求）
+                # vLLM 這裡會根據 policy（FCFS 或 PRIORITY）來決定優先順序。
                 request_queue = self._select_waiting_queue_for_scheduling()
                 assert request_queue is not None
 
+                # 只看一下 queue 最前面的請求，但不取出（因為可能還要 skip）
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                # try to promote blocked statuses while traversing skipped queue.
+                # try to promote blocked statuses (ex waiting for remote KVCache) while traversing skipped queue.
                 if self._is_blocked_waiting_status(
                     request.status
                 ) and not self._try_promote_blocked_waiting_request(request):
@@ -545,12 +541,13 @@ class Scheduler(SchedulerInterface):
                             "%s is still in WAITING_FOR_REMOTE_KVS state.",
                             request_id,
                         )
+                    # promote failed, prepend to skipped_waiting
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
 
                 # Check that adding the request still respects the max_loras
-                # constraint.
+                # constraint. (ignore)
                 if (
                     self.lora_config
                     and request.lora_request
@@ -564,25 +561,30 @@ class Scheduler(SchedulerInterface):
                     step_skipped_waiting.prepend_request(request)
                     continue
 
+                # prefix caching
                 num_external_computed_tokens = 0
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
 
                 # Get already-cached tokens.
+                # pure new request, not prefilled yet
                 if request.num_computed_tokens == 0:
                     # Get locally-cached tokens.
+                    # get_computed_blocks 會檢查這個 prompt 的前綴（prefix）是否已經被其他 request 算過並存在 KV cache 裡
+                    # 回傳new_computed_blocks, num_new_local_computed_tokens
                     new_computed_blocks, num_new_local_computed_tokens = (
                         self.kv_cache_manager.get_computed_blocks(request)
                     )
 
-                    # Get externally-cached tokens if using a KVConnector.
+                    # Get externally-cached tokens if using a KVConnector. (遠端KVCache prefix)
                     if self.connector is not None:
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, num_new_local_computed_tokens
                             )
                         )
-
+                        
+                        # Connector not ready
                         if ext_tokens is None:
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
@@ -604,7 +606,7 @@ class Scheduler(SchedulerInterface):
                     )
                     assert num_computed_tokens <= request.num_tokens
 
-                    # Track first scheduled prefill, not post-preemption repeat prefills
+                    # Track first scheduled prefill, not post-preemption repeat prefills (stats collect)
                     if request.prefill_stats is not None:
                         assert num_computed_tokens <= request.num_prompt_tokens
                         request.prefill_stats.set(
@@ -612,6 +614,9 @@ class Scheduler(SchedulerInterface):
                             num_local_cached_tokens=num_new_local_computed_tokens,
                             num_external_cached_tokens=num_external_computed_tokens,
                         )
+                
+                # 這個 request 之前已經被 preempt 過一次，部分 prompt 已經 prefill 完成（但還沒 decode）。
+                # 使用 KVTransfer / KVConnector + async KV receive 的情況：遠端 KV cache 已經非同步傳過來了，現在 num_computed_tokens 已經更新 > 0
                 else:
                     # KVTransfer: WAITING reqs have num_computed_tokens > 0
                     # after async KV recvs are completed.
@@ -623,6 +628,7 @@ class Scheduler(SchedulerInterface):
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
 
+                # wait for remote KV
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -631,7 +637,7 @@ class Scheduler(SchedulerInterface):
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
                     # `request.num_prompt_tokens` to consider the resumed
-                    # requests, which have output tokens.
+                    # requests, which have output tokens (already decode but preempted).
                     num_new_tokens = request.num_tokens - num_computed_tokens
                     threshold = self.scheduler_config.long_prefill_token_threshold
                     if 0 < threshold < num_new_tokens:
@@ -650,7 +656,7 @@ class Scheduler(SchedulerInterface):
                     num_new_tokens = min(num_new_tokens, token_budget)
                     assert num_new_tokens > 0
 
-                    # Schedule encoder inputs.
+                    # Schedule encoder inputs. (ignore)
                     if request.has_encoder_inputs:
                         (
                             encoder_inputs_to_schedule,
@@ -668,6 +674,7 @@ class Scheduler(SchedulerInterface):
                             # The request cannot be scheduled.
                             break
 
+                # (ignore) 
                 if self.need_mamba_block_aligned_split:
                     num_new_tokens = self._mamba_block_aligned_split(
                         request,
@@ -682,12 +689,12 @@ class Scheduler(SchedulerInterface):
                 # is used with Spec Decoding where an
                 # extra block gets allocated which
                 # creates a mismatch between the number
-                # of local and remote blocks.
+                # of local and remote blocks.(ignore)
                 effective_lookahead_tokens = (
                     0 if request.num_computed_tokens == 0 else self.num_lookahead_tokens
                 )
 
-                # Determine if we need to allocate cross-attention blocks.
+                # Determine if we need to allocate cross-attention blocks.(ignore)
                 num_encoder_tokens = 0
                 if (
                     self.is_encoder_decoder
@@ -699,6 +706,7 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
+                # result ot kv cache manager
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_new_tokens,
@@ -724,6 +732,7 @@ class Scheduler(SchedulerInterface):
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
                 # needed for this request.
+                # update_state_after_alloc：把這次 allocation 的最終狀態通知給 KV Connector
                 if self.connector is not None:
                     self.connector.update_state_after_alloc(
                         request,
